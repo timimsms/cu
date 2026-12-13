@@ -331,7 +331,54 @@ func TestRetryTransportHTTP(t *testing.T) {
 		assert.Equal(t, int32(1), counter.closed.Load(), "body of the 429 must be closed before waiting")
 	})
 
-	t.Run("POST body is resent intact", func(t *testing.T) {
+	t.Run("POST is not retried on 5xx", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, "bad gateway")
+		}))
+		t.Cleanup(srv.Close)
+
+		transport := &retryTransport{base: http.DefaultTransport, sleep: (&fakeSleeper{}).sleep}
+		req, _ := http.NewRequest("POST", srv.URL, bytes.NewBufferString(`{"name":"task"}`))
+
+		resp, err := transport.RoundTrip(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+
+		assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
+		assert.Equal(t, int32(1), calls.Load(), "a POST that may have been processed must not be replayed")
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, "bad gateway", string(body), "the response must reach the caller readable")
+	})
+
+	t.Run("PUT and DELETE are retried on 5xx", func(t *testing.T) {
+		for _, method := range []string{"PUT", "DELETE"} {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) < 2 {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			transport := &retryTransport{base: http.DefaultTransport, sleep: (&fakeSleeper{}).sleep}
+			req, _ := http.NewRequest(method, srv.URL, nil)
+
+			resp, err := transport.RoundTrip(req)
+			require.NoError(t, err, method)
+			_ = resp.Body.Close()
+			srv.Close()
+
+			assert.Equal(t, 200, resp.StatusCode, method)
+			assert.Equal(t, int32(2), calls.Load(), method)
+		}
+	})
+
+	t.Run("POST body is resent intact on 429", func(t *testing.T) {
 		const payload = `{"name":"task"}`
 		var mu sync.Mutex
 		var bodies []string
@@ -342,7 +389,7 @@ func TestRetryTransportHTTP(t *testing.T) {
 			bodies = append(bodies, string(data))
 			mu.Unlock()
 			if calls.Add(1) < 3 {
-				w.WriteHeader(http.StatusBadGateway)
+				w.WriteHeader(http.StatusTooManyRequests)
 				return
 			}
 			w.WriteHeader(http.StatusOK)

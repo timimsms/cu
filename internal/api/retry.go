@@ -65,6 +65,15 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 
+		// A 5xx or a dropped connection can arrive after ClickUp has already
+		// acted on the request. Replaying a POST then creates a second task or
+		// comment, so only idempotent methods retry those. A 429 is refused
+		// before processing, so it is safe to replay for every method.
+		rateLimited := err == nil && resp.StatusCode == http.StatusTooManyRequests
+		if !rateLimited && !isIdempotent(req.Method) {
+			return resp, err
+		}
+
 		// Out of attempts: hand back the last response with its body still open
 		if attempt == retryMaxAttempts-1 {
 			return resp, err
@@ -89,6 +98,17 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			backoff = retryMaxBackoff
 		}
 	}
+}
+
+// isIdempotent reports whether replaying a request with this method cannot
+// change the outcome (RFC 9110 §9.2.2). An empty method means GET.
+func isIdempotent(method string) bool {
+	switch method {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions,
+		http.MethodPut, http.MethodDelete, http.MethodTrace:
+		return true
+	}
+	return false
 }
 
 func (t *retryTransport) clock() time.Time {
